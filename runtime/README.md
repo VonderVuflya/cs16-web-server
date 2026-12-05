@@ -4,16 +4,18 @@ The supervisor runs on a Docker host with Python 3.9+ and Docker BuildKit. Each 
 
 ## Build the room image
 
-From the repository root, choose a local directory for the four build inputs.
+From the repository root, build the corrected engine and prepare the plugin dependencies.
 
 ```sh
 deps="$(mktemp -d)"
 runtime/fetch-deps.sh "$deps"
 install -m 0644 /path/to/compatible/metamod_i386.so "$deps/metamod_i386.so"
-docker build --platform linux/386 --build-context "deps=$deps" -t cs16-room:local runtime
+engine_out="$(mktemp -d)"
+docker buildx build --platform linux/386 -f engine/Dockerfile --output "type=local,dest=$engine_out" .
+docker build --platform linux/386 --build-context "engine=$engine_out" --build-context "deps=$deps" -t cs16-room:local runtime
 ```
 
-The fetch script checks the AMX Mod X and YaPB archive digests. The default engine image is pinned to the base used for the compatibility check. To use an engine image built elsewhere in this fork, pass `--build-arg CS16_BASE_IMAGE=<image>`. The image builds the Pawn plugin and carries the standard AMXX administration and voting plugins. Inject the operator's `users.ini` at launch. Keep credentials outside the build context.
+The fetch script checks the AMX Mod X and YaPB archive digests. The game data comes from the pinned base image. The executable is rebuilt from the pinned Xash3D and Go wrapper sources with the network memory ownership fix. To use an engine image built elsewhere in this fork, pass `--build-arg CS16_BASE_IMAGE=<image>`. The image builds the Pawn plugin and carries the standard AMXX administration and voting plugins. Inject the operator's `users.ini` at launch. Keep credentials outside the build context.
 
 Use a Metamod-R build that supports the static Xash executable. The reference binary from the existing deployment has SHA-256 `e4d6d03c05c06b72c9b239a6d3efefd94536c1ef52dc11d4ef84f9db7ba9b28c`. To build the same source revision, use a Linux build environment with CMake, GCC/G++ multilib and Git.
 

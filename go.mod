@@ -30,3 +30,5 @@ require (
 	golang.org/x/net v0.42.0 // indirect
 	golang.org/x/sys v0.34.0 // indirect
 )
+
+replace github.com/yohimik/goxash3d-fwgs => github.com/kzzalews/goxash3d-fwgs v0.0.0-20250730003640-90b4aa816099

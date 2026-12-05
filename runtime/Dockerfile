@@ -3,6 +3,7 @@ FROM ${CS16_BASE_IMAGE}
 USER root
 WORKDIR /xashds
 
+COPY --from=engine xash filesystem_stdio.so ./
 COPY --from=deps metamod_i386.so amxx-base.tar.gz amxx-cstrike.tar.gz yapb.tar.gz /tmp/cs16-deps/
 COPY plugins/cs16_room.sma /tmp/cs16_room.sma
 RUN set -eu; \

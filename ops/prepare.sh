@@ -99,4 +99,7 @@ fi
 
 "$repo/runtime/fetch-deps.sh" "$work/deps"
 cp "$metamod" "$work/deps/metamod_i386.so"
-docker build --platform linux/386 --build-context deps="$work/deps" -t "$room_image" "$repo/runtime"
+docker buildx build --platform linux/386 -f "$repo/engine/Dockerfile" \
+    --output "type=local,dest=$work/engine" "$repo"
+docker build --platform linux/386 --build-context "engine=$work/engine" \
+    --build-context "deps=$work/deps" -t "$room_image" "$repo/runtime"

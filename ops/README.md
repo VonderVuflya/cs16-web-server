@@ -9,7 +9,7 @@ ops/stack.sh up
 
 Open `http://localhost:38080` and sign in as `admin`. The launcher prints the path to the generated password file. The first sign-in uses the password from that file. Keep the launcher running during testing. Stop it with Ctrl+C, then run `ops/stack.sh down` to remove this project's Compose containers and network. `down` keeps the SQLite and room state.
 
-`prepare.sh` verifies the stock client BSPs against the server BSPs from the pinned release image, builds the shared asset index, and builds the room image. It can build the patched Metamod from pinned source. To reproduce an existing server's verified Metamod binary, give `ops/fetch-plugins.sh` an SSH host and container name before running `prepare.sh`. It uses a read-only release-file allowlist. AMX Mod X and YaPB are sourced from checksum-verified releases with a blank room admin file. The extracted archive, artifacts and development state live under the ignored `ops/.local` path by default.
+`prepare.sh` verifies the stock client BSPs against the server BSPs from the pinned release image, builds the shared asset index, compiles the corrected Xash3D server and creates the room image. It can build the patched Metamod from pinned source. To reproduce an existing server's verified Metamod binary, give `ops/fetch-plugins.sh` an SSH host and container name before running `prepare.sh`. It uses a read-only release-file allowlist. AMX Mod X and YaPB are sourced from checksum-verified releases with a blank room admin file. The extracted archive, artifacts and development state live under the ignored `ops/.local` path by default.
 
 ## Runtime and gateway
 

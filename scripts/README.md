@@ -15,4 +15,4 @@ python3 scripts/game-assets.py /path/to/stock/game-assets /path/to/room/game-ass
   --custom-maps /path/to/room/maps --default-map de_custom
 ```
 
-The default Dockerfile target uses the pinned upstream server binary, archive and game modules. Use `--target source-runtime` to rebuild the native server when its upstream Go and Xash repositories are accessible. To build the browser client locally, extract the image's `/xashds/public/assets` directory, then run `sh scripts/install-client-libs.sh /path/to/extracted/assets src/client/src/client-libs`, `npm ci`, and `npm run build`. `npm test` covers the client and manifest generator.
+The default Dockerfile target builds the patched native server and uses the pinned upstream archive and game modules. See [the engine build](../engine/README.md) to export the native files for room images. To build the browser client locally, extract the image's `/xashds/public/assets` directory, then run `sh scripts/install-client-libs.sh /path/to/extracted/assets src/client/src/client-libs`, `npm ci`, and `npm run build`. `npm test` covers the client and manifest generator.
