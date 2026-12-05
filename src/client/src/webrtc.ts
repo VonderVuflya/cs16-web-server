@@ -2,25 +2,17 @@ import { Net, type Packet, Xash3D, type Xash3DOptions } from 'xash3d-fwgs';
 
 export class Xash3DWebRTC extends Xash3D {
   private channel?: RTCDataChannel;
-  private resolve?: (value?: unknown) => void;
   private ws?: WebSocket;
   private peer?: RTCPeerConnection;
   private candidates: RTCIceCandidateInit[] = [];
   private wasRemote = false;
-  private timeout?: ReturnType<typeof setTimeout>;
 
   constructor(opts?: Xash3DOptions) {
     super(opts);
     this.net = new Net(this);
   }
 
-  async init() {
-    await Promise.all([super.init(), this.connect()]);
-  }
-
-  initConnection() {
-    if (this.peer) return;
-
+  private initConnection(onReady: () => void) {
     this.peer = new RTCPeerConnection();
     this.peer.onicecandidate = (e) => {
       if (!e.candidate) {
@@ -70,22 +62,15 @@ export class Xash3DWebRTC extends Xash3D {
           this.channel = e.channel;
         }
         if (channelsCount === 2) {
-          if (this.resolve) {
-            const r = this.resolve;
-            this.resolve = undefined;
-            if (this.timeout) {
-              clearTimeout(this.timeout);
-              this.timeout = undefined;
-            }
-            r();
-          }
+          onReady();
         }
       };
     };
   }
 
   private wsSend(event: string, data: unknown) {
-    this.ws?.send(
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    this.ws.send(
       JSON.stringify({
         event,
         data,
@@ -93,12 +78,41 @@ export class Xash3DWebRTC extends Xash3D {
     );
   }
 
-  async connect() {
-    return new Promise((resolve) => {
-      this.resolve = resolve;
-      const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const host = window.location.host;
-      this.ws = new WebSocket(`${protocol}://${host}/websocket`);
+  async connect(url: URL): Promise<void> {
+    if (this.channel?.readyState === 'open') return;
+    this.peer?.close();
+    this.ws?.close();
+    this.channel = undefined;
+    this.candidates = [];
+    this.wasRemote = false;
+    const ws = new WebSocket(url);
+    this.ws = ws;
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        this.peer?.close();
+        this.channel = undefined;
+        ws.close();
+        reject(error);
+      };
+      const timeout = setTimeout(() => fail(new Error('Game room connection timed out.')), 20_000);
+      ws.onerror = ws.onclose = () => fail(new Error('Could not connect to the game room.'));
+      ws.onopen = () => {
+        try {
+          this.initConnection(() => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            resolve();
+          });
+        } catch {
+          fail(new Error('Could not initialize the game room connection.'));
+        }
+      };
       const handler = async (e: MessageEvent) => {
         const parsed = JSON.parse(e.data);
         switch (parsed.event) {
@@ -109,7 +123,7 @@ export class Xash3DWebRTC extends Xash3D {
             this.wsSend('answer', answer);
             if (!this.wasRemote) {
               this.wasRemote = true;
-              this.candidates.forEach((c) => this.peer!.addIceCandidate(c));
+              await Promise.all(this.candidates.map((c) => this.peer!.addIceCandidate(c)));
               this.candidates = [];
             }
             break;
@@ -122,15 +136,17 @@ export class Xash3DWebRTC extends Xash3D {
             break;
         }
       };
-      this.ws!.onopen = () => {
-        this.initConnection();
+      ws.onmessage = (event) => {
+        void handler(event).catch(() => fail(new Error('Could not establish the game room connection.')));
       };
-      this.ws.addEventListener('message', handler);
     });
   }
 
   sendto(packet: Packet) {
-    if (!this.channel) return;
-    this.channel.send(packet.data);
+    if (this.channel?.readyState !== 'open') return;
+    const { buffer, byteOffset, byteLength } = packet.data;
+    this.channel.send(buffer instanceof ArrayBuffer
+      ? new Int8Array(buffer, byteOffset, byteLength)
+      : packet.data.slice());
   }
 }

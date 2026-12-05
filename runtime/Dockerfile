@@ -1,0 +1,34 @@
+ARG CS16_BASE_IMAGE=ghcr.io/balintsoos/cs16-web-server@sha256:75a410e3406cbc525329df93216c740ca76d92d45b0da7e850ef762b4f106148
+FROM ${CS16_BASE_IMAGE}
+USER root
+WORKDIR /xashds
+
+COPY --from=deps metamod_i386.so amxx-base.tar.gz amxx-cstrike.tar.gz yapb.tar.gz /tmp/cs16-deps/
+COPY plugins/cs16_room.sma /tmp/cs16_room.sma
+RUN set -eu; \
+    cd cstrike; \
+    tar -xzf /tmp/cs16-deps/amxx-base.tar.gz; \
+    tar -xzf /tmp/cs16-deps/amxx-cstrike.tar.gz; \
+    tar -xzf /tmp/cs16-deps/yapb.tar.gz; \
+    install -Dm644 /tmp/cs16-deps/metamod_i386.so addons/metamod/metamod_i386.so; \
+    printf 'gamedll dlls/cs.so\n' > addons/metamod/config.ini; \
+    printf '%s\n' 'linux addons/amxmodx/dlls/amxmodx_mm_i386.so' 'linux addons/yapb/bin/yapb.so' > addons/metamod/plugins.ini; \
+    sed -i 's|^gamedll_linux.*|gamedll_linux "addons/metamod/metamod_i386.so"|' liblist.gam; \
+    grep -q '^gamedll_linux.*metamod_i386' liblist.gam; \
+    sed -i -e 's/^yb_quota .*/yb_quota "0"/' \
+      -e 's/^yb_graph_analyze_auto_start .*/yb_graph_analyze_auto_start "0"/' \
+      -e 's/^yb_graph_url .*/yb_graph_url ""/' addons/yapb/conf/yapb.cfg; \
+    cd addons/amxmodx/scripting; \
+    LD_LIBRARY_PATH=.:/xashds ./amxxpc /tmp/cs16_room.sma -o../plugins/cs16_room.amxx; \
+    cd ../../..; \
+    printf '%s\n' admin.amxx admincmd.amxx adminhelp.amxx multilingual.amxx menufront.amxx mapsmenu.amxx adminvote.amxx cs16_room.amxx > addons/amxmodx/configs/plugins.ini; \
+    : > addons/amxmodx/configs/users.ini; \
+    printf '\n%s\n' 'log on' 'exec cs16_room.cfg' >> server.cfg; \
+    mkdir -p logs download; \
+    chown xashds:xashds . maps logs download; \
+    chown -R xashds:xashds addons; \
+    rm -rf /tmp/cs16-deps /tmp/cs16_room.sma
+COPY --chmod=755 room-entrypoint.sh /usr/local/bin/cs16-room
+USER xashds
+ENTRYPOINT ["/usr/local/bin/cs16-room"]
+CMD ["de_dust2", "16", "classic"]

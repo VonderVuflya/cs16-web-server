@@ -10,6 +10,8 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+src/client/src/client-libs/
+src/client/public/game-assets/
 *.local
 
 # Editor directories and files
@@ -22,3 +24,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local platform state and operator-specific deployment files
+/var/
+/panel/var/
+/deploy/
+__pycache__/

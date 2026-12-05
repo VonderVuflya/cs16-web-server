@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+"""Reconcile local room intent with isolated Xash3D containers."""
+
+import argparse
+from datetime import datetime, timezone
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import tempfile
+import time
+import uuid
+
+
+ROOM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+MAP = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}")
+PASSWORD = re.compile(r"[A-Za-z0-9_-]{0,64}")
+TERMINAL_COLOR = re.compile(r"\x1b\[[0-9;]*m")
+ENGINE_TIME = re.compile(r"^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] ")
+MODES = {"classic", "deathmatch", "gungame", "zombie"}
+DEFAULTS = dict(startMoney=800, freezeTime=6, gravity=800, friendlyFire=False, private=False)
+CVARS = {
+    "startMoney": ("mp_startmoney", 0, 16000),
+    "freezeTime": ("mp_freezetime", 0, 60),
+    "gravity": ("sv_gravity", 100, 2000),
+    "friendlyFire": ("mp_friendlyfire", 0, 1),
+}
+MAX_BSP = 64 * 1024 * 1024
+MAX_LINE = 512
+MAX_CONSOLE = 4 * 1024 * 1024
+LABEL = "io.cs16.room-supervisor"
+
+
+def integer(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+@dataclass(frozen=True)
+class Desired:
+    running: bool
+    map: str
+    mode: str
+    port: int
+    max_players: int
+    settings: dict
+    password: str
+    wake_at: object
+
+    @classmethod
+    def parse(cls, raw):
+        if not isinstance(raw, dict):
+            raise ValueError("desired.json must contain an object")
+        running = raw.get("running")
+        map_name = raw.get("map")
+        mode = raw.get("mode")
+        port = raw.get("port")
+        max_players = raw.get("maxPlayers", 16)
+        wake_at = raw.get("wakeAt")
+        if type(running) is not bool or not isinstance(map_name, str) or not MAP.fullmatch(map_name):
+            raise ValueError("invalid running or map")
+        if not isinstance(mode, str) or mode not in MODES or not integer(port, 1024, 65535):
+            raise ValueError("invalid mode or port")
+        if not integer(max_players, 2, 32):
+            raise ValueError("maxPlayers must be 2–32")
+        if wake_at is not None and not (
+            integer(wake_at, 0, 2**53 - 1) or isinstance(wake_at, str) and 0 < len(wake_at) <= 80
+        ):
+            raise ValueError("invalid wakeAt")
+        supplied = raw.get("settings", {})
+        if not isinstance(supplied, dict):
+            raise ValueError("settings must be an object")
+        settings = {key: supplied.get(key, default) for key, default in DEFAULTS.items()}
+        for key in ("friendlyFire", "private"):
+            if type(settings[key]) is not bool:
+                raise ValueError(f"{key} must be a boolean")
+        for key in ("startMoney", "freezeTime", "gravity"):
+            _, low, high = CVARS[key]
+            if not integer(settings[key], low, high):
+                raise ValueError(f"{key} must be {low}–{high}")
+        password = raw.get("password", "")
+        if not isinstance(password, str) or not PASSWORD.fullmatch(password):
+            raise ValueError("invalid room password token")
+        if settings["private"] and (not password or password.lower() == "none"):
+            raise ValueError("private room requires desired.password")
+        return cls(running, map_name, mode, port, max_players, settings, password, wake_at)
+
+    def settings_commands(self):
+        password = self.password if self.settings["private"] else ""
+        return [
+            *(f"{name} {int(self.settings[key])}" for key, (name, _, _) in CVARS.items()),
+            f'sv_password "{password}"',
+        ]
+
+    def offline_state(self):
+        return dict(online=False, map=self.map, mode=self.mode, maxPlayers=self.max_players,
+                    players=[], settings=self.settings)
+
+
+def wake_requested(desired, idle):
+    return desired.running and (idle is None or idle.get("wakeAt") != desired.wake_at)
+
+
+def command(data):
+    """Accept individual typed console operations, never an arbitrary command buffer."""
+    if len(data) > MAX_LINE or any(byte < 32 or byte > 126 for byte in data):
+        raise ValueError("invalid command frame")
+    line = data.decode("ascii").strip()
+    if line in {"status", "stats", "version", "meta list", "amxx plugins", "amxx modules"}:
+        return line
+    if line == "bot_kick":
+        return "yb kickall"
+    parts = line.split()
+    if len(parts) == 1 and parts[0] == "bot_add":
+        return "yb add"
+    if len(parts) != 2:
+        raise ValueError("unsupported command")
+    name, value = parts
+    if name in {"bot_add", "cs16_bot"} and value.lower() in {"auto", "t", "ct"}:
+        team = value.lower()
+        return "yb add" if team == "auto" else f"yb add_{team}"
+    if name in {"changelevel", "amx_map"} and MAP.fullmatch(value):
+        return f"changelevel {value}"
+    if name == "kick" and re.fullmatch(r"#[1-9][0-9]{0,9}", value) and int(value[1:]) <= 2**31 - 1:
+        return f"kick {value}"
+    if name == "sv_password" and len(value) >= 2 and value[0] == value[-1] == '"' and PASSWORD.fullmatch(value[1:-1]):
+        return f"sv_password {value}"
+    if re.fullmatch(r"[0-9]{1,5}", value):
+        limits = {cvar: (low, high) for cvar, low, high in CVARS.values()}
+        limits.update(sv_restart=(1, 60), sv_restartround=(1, 60))
+        if name in limits and integer(int(value), *limits[name]):
+            return f"{name} {int(value)}"
+    raise ValueError("unsupported command")
+
+
+def open_regular(path, flags=os.O_RDONLY, mode=0o640):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError(f"{path.name} must be a regular file")
+    return fd
+
+
+def read_json(path):
+    with os.fdopen(open_regular(path), "rb") as file:
+        data = file.read(32769)
+    if len(data) > 32768:
+        raise ValueError(f"{path.name} exceeds 32 KiB")
+    return json.loads(data)
+
+
+def atomic_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        scratch = Path(file.name)
+        try:
+            os.fchmod(file.fileno(), 0o640)
+            json.dump(value, file, ensure_ascii=False, separators=(",", ":"))
+            file.write("\n")
+            file.close()
+            os.replace(scratch, path)
+        finally:
+            scratch.unlink(missing_ok=True)
+
+
+def append(path, value):
+    with os.fdopen(open_regular(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "w", encoding="utf-8") as file:
+        file.write(value)
+
+
+def stage_maps(source, target):
+    """Validate BSP v30 directories and stage a bounded snapshot of regular files."""
+    if source.is_symlink() or not source.is_dir():
+        return
+    total = 0
+    for path in sorted(source.iterdir()):
+        if path.suffix != ".bsp" or not MAP.fullmatch(path.stem):
+            continue
+        try:
+            with os.fdopen(open_regular(path), "rb") as file:
+                size = os.fstat(file.fileno()).st_size
+                header = file.read(124)
+                if len(header) != 124 or size > MAX_BSP or total + size > 4 * MAX_BSP:
+                    continue
+                version, *lumps = struct.unpack("<31i", header)
+                if version != 30 or not any(lumps[1::2]):
+                    continue
+                if any(length < 0 or length and (offset < 124 or offset + length > size)
+                       for offset, length in zip(lumps[::2], lumps[1::2])):
+                    continue
+                staged = target / path.name
+                with staged.open("wb") as out:
+                    out.write(header)
+                    out.write(file.read(size - 124))
+                if staged.stat().st_size != size:
+                    staged.unlink()
+                    continue
+                staged.chmod(0o644)
+                total += size
+        except (OSError, ValueError):
+            continue
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class Room:
+    def __init__(self, path, namespace, selector, config):
+        self.path = path
+        self.namespace = namespace
+        self.name = f"cs16-{namespace}-{path.name}"
+        self.selector = selector
+        self.config = config
+        self.desired = None
+        self.launched = None
+        self.process = None
+        self.work = None
+        self.instance_id = None
+        self.state = None
+        self.pending = None
+        self.stdout = bytearray()
+        self.fifo_buffer = bytearray()
+        self.discard_command = False
+        self.output_queue = bytearray()
+        self.quit_reason = None
+        self.restart_at = 0
+        self.failures = 0
+        self.deadline = 0
+        self.last_active = 0
+        self.last_state = 0
+        self.last_error = None
+        self.wins = {}
+        self.match_id = None
+        self.match_sequence = 0
+        self.secrets = set()
+        self.idle_path = path / ".runtime-idle.json"
+        try:
+            self.idle = read_json(self.idle_path)
+            if not isinstance(self.idle, dict):
+                self.idle = None
+        except (OSError, ValueError):
+            self.idle = None
+
+        fifo = path / "commands"
+        try:
+            os.mkfifo(fifo, 0o660)
+        except FileExistsError:
+            pass
+        self.fifo = os.open(fifo, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+        if not stat.S_ISFIFO(os.fstat(self.fifo).st_mode):
+            os.close(self.fifo)
+            self.fifo = None
+            raise ValueError("commands must be a FIFO")
+        self.selector.register(self.fifo, selectors.EVENT_READ, self.read_commands)
+
+    def log(self, line):
+        for secret in sorted(self.secrets, key=len, reverse=True):
+            line = line.replace(secret, "[redacted]")
+        path = self.path / "console.log"
+        try:
+            if path.lstat().st_size >= MAX_CONSOLE:
+                path.replace(self.path / "console.log.1")
+        except FileNotFoundError:
+            pass
+        append(path, line + "\n")
+
+    def error(self, message):
+        if self.last_error != message:
+            self.log(f"[runtime] {message}")
+            self.last_error = message
+
+    def publish(self, state):
+        if self.state != state:
+            atomic_json(self.path / "state.json", state)
+            self.state = state
+
+    def event(self, event_type, **payload):
+        ts = timestamp()
+        record = dict(payload, type=event_type, at=ts, ts=ts, matchId=self.match_id, roomId=self.path.name)
+        append(self.path / "events.ndjson", json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    def finish_match(self, reason, winner=None):
+        if self.match_id is None:
+            return
+        ct, t = self.wins.get("CT", 0), self.wins.get("T", 0)
+        if winner is None:
+            winner = "CT" if ct > t else "T" if t > ct else None
+        self.event("match_end", map=self.state["map"], mode=self.state["mode"],
+                   winner=winner, score={"CT": ct, "T": t}, reason=reason)
+        self.match_id = None
+
+    def read_commands(self):
+        data = os.read(self.fifo, 8192)
+        # Only LF ends a frame. CR and all other controls are rejected by command().
+        for index, fragment in enumerate(data.split(b"\n")):
+            if index:
+                if not self.discard_command and self.fifo_buffer:
+                    self.handle_command(bytes(self.fifo_buffer))
+                self.fifo_buffer.clear()
+                self.discard_command = False
+            if len(self.fifo_buffer) + len(fragment) > MAX_LINE:
+                self.discard_command = True
+                self.fifo_buffer.clear()
+            if not self.discard_command:
+                self.fifo_buffer.extend(fragment)
+
+    def handle_command(self, raw):
+        try:
+            line = command(raw)
+        except ValueError:
+            self.log("[runtime] rejected unsupported console command")
+            return
+        if not self.process or self.quit_reason or not self.state or not self.state["online"]:
+            self.log("[runtime] discarded console command while room is not ready")
+            return
+        if line.startswith("sv_password "):
+            secret = line.split('"')[1]
+            if secret:
+                self.secrets.add(secret)
+        if line.startswith("changelevel "):
+            map_name = line.split()[1]
+            # Desired map reconciliation installs uploads made after launch.
+            if (self.path / "maps" / f"{map_name}.bsp").is_file() and not (self.work / "maps" / f"{map_name}.bsp").is_file():
+                self.log("[runtime] waiting for desired.map to install the uploaded map")
+                return
+        if line.startswith("kick "):
+            line = f"cs16_{line}"
+        self.send(line)
+
+    def send(self, line):
+        if len(self.output_queue) + len(line) > 16384:
+            self.log("[runtime] console queue is full")
+            return
+        self.output_queue.extend((line + "\n").encode("ascii"))
+        fd = self.process.stdin.fileno()
+        try:
+            self.selector.register(fd, selectors.EVENT_WRITE, self.write_commands)
+        except KeyError:
+            pass
+
+    def write_commands(self):
+        fd = self.process.stdin.fileno()
+        try:
+            count = os.write(fd, self.output_queue)
+            del self.output_queue[:count]
+        except BlockingIOError:
+            return
+        except BrokenPipeError:
+            self.output_queue.clear()
+        if not self.output_queue:
+            self.selector.unregister(fd)
+
+    def read_engine(self):
+        data = os.read(self.process.stdout.fileno(), 65536)
+        if not data:
+            self.selector.unregister(self.process.stdout.fileno())
+            return
+        self.stdout.extend(data)
+        while b"\n" in self.stdout:
+            raw, _, self.stdout = self.stdout.partition(b"\n")
+            self.engine_line(raw.decode("utf-8", errors="replace").rstrip("\r"))
+        if len(self.stdout) > 65536:
+            self.stdout.clear()
+
+    def engine_line(self, line):
+        line = ENGINE_TIME.sub("", TERMINAL_COLOR.sub("", line), count=1)
+        marker, _, rest = line.partition(" ")
+        if marker not in {"CS16_STATE", "CS16_PLAYER", "CS16_END", "CS16_EVENT"}:
+            self.log(line)
+            return
+        if marker == "CS16_END":
+            if self.pending is not None:
+                if self.quit_reason is None:
+                    self.snapshot(self.pending)
+                self.pending = None
+            return
+        try:
+            payload = json.loads(rest)
+        except ValueError:
+            return
+        if not isinstance(payload, dict):
+            return
+        if marker == "CS16_STATE":
+            self.pending = dict(payload, players=[])
+        elif marker == "CS16_PLAYER" and self.pending is not None:
+            if len(self.pending["players"]) < 32:
+                self.pending["players"].append(payload)
+        elif marker == "CS16_EVENT" and self.match_id:
+            event_type = payload.pop("type", None)
+            if event_type in ("kill", "round_start", "round_end", "mode_win", "respawn", "weapon_level", "infection"):
+                if event_type == "round_end" and payload.get("winner") in {"CT", "T"}:
+                    team = payload["winner"]
+                    self.wins[team] = self.wins.get(team, 0) + 1
+                self.event(event_type, **dict(payload, map=self.state["map"], mode=self.state["mode"]))
+                if event_type == "mode_win":
+                    self.finish_match("mode_win", payload.get("name"))
+
+    def snapshot(self, payload):
+        map_name, mode = payload.get("map"), payload.get("mode")
+        slots, settings = payload.get("maxPlayers"), payload.get("settings")
+        if not (
+            isinstance(map_name, str) and MAP.fullmatch(map_name) and self.launched and mode == self.launched.mode
+            and integer(slots, 1, 32) and isinstance(settings, dict) and settings.keys() == DEFAULTS.keys()
+        ):
+            return
+        players = []
+        for player in payload["players"]:
+            if (integer(player.get("id"), 1, 2**31 - 1) and isinstance(player.get("name"), str)
+                    and player.get("team") in ("CT", "T", "SPEC", "UNASSIGNED")
+                    and integer(player.get("ping"), 0, 65535) and type(player.get("bot")) is bool):
+                players.append({k: player[k] for k in ("id", "name", "team", "ping", "bot")})
+        previous = self.state
+        new_map_or_mode = not previous["online"] or previous["map"] != map_name or previous["mode"] != mode
+        new_match = not self.match_id or new_map_or_mode
+        if new_match:
+            self.finish_match("map_change")
+        state = dict(online=True, map=map_name, mode=mode, maxPlayers=slots, settings=settings,
+                     players=players, instanceId=self.instance_id)
+        self.publish(state)
+        now = time.monotonic()
+        self.last_state = now
+        self.failures = 0
+        if any(not player["bot"] for player in players):
+            self.last_active = now
+        if new_match:
+            self.match_sequence += 1
+            self.match_id = f"{self.path.name}-{time.time_ns()}-{self.match_sequence}"
+            self.wins = {}
+            self.event("match_start", map=map_name, mode=mode)
+            if new_map_or_mode:
+                for line in self.launched.settings_commands():
+                    self.send(line)
+        old_players = {} if new_map_or_mode else {p["id"]: p for p in previous["players"]}
+        new_players = {p["id"]: p for p in players}
+        for event_type, removed, added in (("leave", old_players, new_players), ("join", new_players, old_players)):
+            for user_id in removed.keys() - added.keys():
+                self.event(event_type, **dict(removed[user_id], map=map_name, mode=mode))
+
+    def launch(self, desired, now):
+        self.work = Path(tempfile.mkdtemp(prefix=f"{self.path.name}-", dir=self.path.parent / ".instances"))
+        self.work.chmod(0o755)
+        maps = self.work / "maps"
+        maps.mkdir()
+        maps.chmod(0o755)
+        stage_maps(self.path / "maps", maps)
+        primary_classic = desired.port == self.config.first_port and desired.mode == "classic"
+        rotation = self.config.primary_rotation if primary_classic else []
+        mapcycle = self.work / "mapcycle.txt"
+        mapcycle.write_text("\n".join(rotation or [desired.map]) + "\n", encoding="ascii")
+        mapcycle.chmod(0o644)
+        config_file = self.work / "room.cfg"
+        config_file.write_text("\n".join([
+            'rcon_password ""', "sv_lan 0", "sv_allowupload 0", f"mp_timelimit {30 if rotation else 0}",
+            "mapcyclefile cs16_mapcycle.txt",
+            *desired.settings_commands(), "",
+        ]), encoding="ascii")
+        config_file.chmod(0o644)
+        if desired.password:
+            self.secrets.add(desired.password)
+        args = [
+            self.config.docker, "run", "--rm", "-i", "--name", self.name,
+            "--label", f"{LABEL}={self.namespace}",
+            "--platform", "linux/386", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--memory", self.config.memory, "--cpus", self.config.cpus, "--pids-limit", "128",
+            "--log-driver", "none", "-e", f"PORT={desired.port}",
+            "-p", f"{self.config.http_bind}:{desired.port}:27016/tcp",
+            "-p", f"{self.config.udp_bind}:{desired.port}:{desired.port}/udp",
+            "--mount", f"type=bind,source={self.work},target=/run/cs16-room,readonly",
+        ]
+        if self.config.advertise_ip:
+            args.extend(["-e", f"IP={self.config.advertise_ip}"])
+        if self.config.network:
+            args.extend(["--network", self.config.network, "--network-alias", f"cs16-room-{desired.port}"])
+        if self.config.users_file and desired.port == self.config.first_port:
+            args.extend(["--mount", f"type=bind,source={self.config.users_file},"
+                         "target=/xashds/cstrike/addons/amxmodx/configs/users.ini,readonly"])
+        args.extend([self.config.image, desired.map, str(desired.max_players), desired.mode])
+        self.log("[runtime] starting room")
+        self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, bufsize=0)
+        self.instance_id = str(uuid.uuid4())
+        os.set_blocking(self.process.stdout.fileno(), False)
+        os.set_blocking(self.process.stdin.fileno(), False)
+        self.selector.register(self.process.stdout.fileno(), selectors.EVENT_READ, self.read_engine)
+        self.launched = desired
+        self.last_active = self.last_state = now
+
+    def request_stop(self, reason, now):
+        if self.quit_reason is None:
+            self.quit_reason = reason
+            self.deadline = now + 5
+            self.send("quit")
+
+    def remove_container(self):
+        subprocess.run([self.config.docker, "rm", "-f", self.name], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False, timeout=10)
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+
+    def reap(self, now):
+        for file in (self.process.stdout, self.process.stdin):
+            try:
+                self.selector.unregister(file.fileno())
+            except KeyError:
+                pass
+            file.close()
+        reason = self.quit_reason or "engine_exit"
+        if self.path.is_dir():
+            self.finish_match(reason)
+            self.log(f"[runtime] room stopped ({reason}, exit {self.process.returncode})")
+        self.process = self.launched = self.pending = self.quit_reason = None
+        self.stdout.clear()
+        self.output_queue.clear()
+        self.cleanup_work()
+        if self.path.is_dir():
+            self.publish(self.desired.offline_state())
+        if reason in {"engine_exit", "telemetry_timeout"}:
+            self.defer_restart(now)
+        else:
+            self.restart_at = now
+
+    def defer_restart(self, now):
+        self.failures = min(self.failures + 1, 5)
+        self.restart_at = now + min(60, 2 ** self.failures)
+
+    def cleanup_work(self):
+        if self.work:
+            shutil.rmtree(self.work, ignore_errors=True)
+            self.work = None
+
+    def reconcile(self, now, reserved_ports):
+        try:
+            desired = Desired.parse(read_json(self.path / "desired.json"))
+            self.last_error = None if desired != self.desired else self.last_error
+            self.desired = desired
+        except (OSError, ValueError) as error:
+            self.error(f"invalid room intent ({error.__class__.__name__})")
+            if self.desired is None:
+                return
+            desired = self.desired
+        if not desired.running and self.idle is not None:
+            self.idle_path.unlink(missing_ok=True)
+            self.idle = None
+        want_run = wake_requested(desired, self.idle)
+        if self.process:
+            if self.process.poll() is not None:
+                self.reap(now)
+                return
+            if self.quit_reason:
+                if now >= self.deadline:
+                    self.remove_container()
+                return
+            if not want_run:
+                self.request_stop("requested", now)
+            elif (desired.port, desired.mode, desired.max_players) != (
+                self.launched.port, self.launched.mode, self.launched.max_players
+            ):
+                self.request_stop("configuration_change", now)
+            elif now - self.last_state > self.config.start_timeout:
+                self.request_stop("telemetry_timeout", now)
+            elif desired.wake_at != self.launched.wake_at:
+                self.apply_intent(desired, now)
+            elif self.config.idle and now - self.last_active >= self.config.idle and self.state["online"]:
+                self.idle = {"wakeAt": desired.wake_at}
+                atomic_json(self.idle_path, self.idle)
+                self.request_stop("idle", now)
+            else:
+                self.apply_intent(desired, now)
+            return
+        self.publish(desired.offline_state())
+        if want_run and now >= self.restart_at:
+            if desired.port in reserved_ports:
+                self.error(f"port {desired.port} is assigned to another running room")
+                return
+            try:
+                self.launch(desired, now)
+                reserved_ports.add(desired.port)
+                self.last_error = None
+            except OSError as error:
+                self.error(f"cannot start room ({error.__class__.__name__})")
+                self.cleanup_work()
+                self.defer_restart(now)
+
+    def apply_intent(self, desired, now):
+        if desired.wake_at != self.launched.wake_at:
+            self.last_active = now
+        if desired.map != self.launched.map:
+            if (self.path / "maps" / f"{desired.map}.bsp").is_file():
+                self.request_stop("map_install", now)
+                return
+            self.send(f"changelevel {desired.map}")
+        if (desired.settings, desired.password) != (self.launched.settings, self.launched.password):
+            if desired.password:
+                self.secrets.add(desired.password)
+            for line in desired.settings_commands():
+                self.send(line)
+        self.launched = desired
+
+    def close(self):
+        if self.process:
+            self.quit_reason = self.quit_reason or "supervisor_stop"
+            self.remove_container()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+            self.reap(time.monotonic())
+        self.selector.unregister(self.fifo)
+        os.close(self.fifo)
+        self.cleanup_work()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rooms-dir", default=os.environ.get("CS16_ROOMS_DIR"), type=Path)
+    parser.add_argument("--image", default=os.environ.get("CS16_ROOM_IMAGE", "cs16-room:local"))
+    parser.add_argument("--docker", default=os.environ.get("CS16_DOCKER", "docker"))
+    parser.add_argument("--http-bind", default=os.environ.get("CS16_HTTP_BIND", "127.0.0.1"))
+    parser.add_argument("--udp-bind", default=os.environ.get("CS16_UDP_BIND", "0.0.0.0"))
+    parser.add_argument("--advertise-ip", default=os.environ.get("CS16_ADVERTISE_IP"))
+    parser.add_argument("--network", default=os.environ.get("CS16_DOCKER_NETWORK"))
+    parser.add_argument("--users-file", default=os.environ.get("CS16_AMXX_USERS_FILE"), type=Path)
+    parser.add_argument("--first-port", default=os.environ.get("CS16_FIRST_PORT"), type=int)
+    parser.add_argument("--primary-rotation", default=os.environ.get("CS16_PRIMARY_ROTATION", ""))
+    parser.add_argument("--memory", default=os.environ.get("CS16_ROOM_MEMORY", "768m"))
+    parser.add_argument("--cpus", default=os.environ.get("CS16_ROOM_CPUS", "1.0"))
+    parser.add_argument("--idle", type=int, default=os.environ.get("CS16_IDLE_SECONDS", "600"))
+    parser.add_argument("--start-timeout", type=int, default=os.environ.get("CS16_START_TIMEOUT", "45"))
+    config = parser.parse_args()
+    if config.rooms_dir is None or config.idle < 0 or config.start_timeout < 1:
+        parser.error("set CS16_ROOMS_DIR and use nonnegative idle and positive telemetry timeout")
+    config.primary_rotation = config.primary_rotation.split(",") if config.primary_rotation else []
+    if any(not MAP.fullmatch(name) for name in config.primary_rotation):
+        parser.error("CS16_PRIMARY_ROTATION must be a comma-separated list of map names")
+    if (config.users_file or config.primary_rotation) and not integer(config.first_port, 1024, 65535):
+        parser.error("CS16_AMXX_USERS_FILE and CS16_PRIMARY_ROTATION require CS16_FIRST_PORT")
+    if config.users_file:
+        config.users_file = config.users_file.resolve()
+        if not config.users_file.is_file() or "," in str(config.users_file):
+            parser.error("CS16_AMXX_USERS_FILE must point to a readable local file without commas in its path")
+    return config
+
+
+def main():
+    config = parse_args()
+    root = config.rooms_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    if "," in str(root):
+        raise ValueError("room root path must not contain a comma")
+    namespace = hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
+    with os.fdopen(open_regular(root / ".supervisor.lock", os.O_RDWR | os.O_CREAT, 0o600), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stale = subprocess.check_output([config.docker, "ps", "-aq", "--filter", f"label={LABEL}={namespace}"],
+                                        text=True, timeout=10).split()
+        if stale:
+            subprocess.run([config.docker, "rm", "-f", *stale], check=True, timeout=20)
+        instances = root / ".instances"
+        if instances.is_dir() and not instances.is_symlink():
+            shutil.rmtree(instances)
+        instances.mkdir(mode=0o700)
+        supervise(root, namespace, config)
+
+
+def supervise(root, namespace, config):
+    stopping = False
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    rooms = {}
+    reported = set()
+    with selectors.DefaultSelector() as selector:
+        try:
+            while not stopping:
+                discovered = {
+                    path for path in root.iterdir()
+                    if ROOM.fullmatch(path.name) and not path.is_symlink()
+                    and path.is_dir() and (path / "desired.json").exists()
+                }
+                for path in sorted(rooms.keys() - discovered):
+                    rooms.pop(path).close()
+                for path in sorted(discovered - rooms.keys()):
+                    try:
+                        rooms[path] = Room(path, namespace, selector, config)
+                        reported.discard(path)
+                    except (OSError, ValueError) as error:
+                        if path not in reported:
+                            print(f"{path.name}: {error}", flush=True)
+                            reported.add(path)
+                now = time.monotonic()
+                ports = {room.launched.port for room in rooms.values() if room.launched}
+                for room in rooms.values():
+                    try:
+                        room.reconcile(now, ports)
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        room.error(f"reconciliation failed ({error.__class__.__name__})")
+                for key, _ in selector.select(0.25):
+                    try:
+                        key.data()
+                    except (BlockingIOError, FileNotFoundError):
+                        pass
+        finally:
+            for room in rooms.values():
+                room.close()
+
+
+if __name__ == "__main__":
+    main()

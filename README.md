@@ -1,5 +1,25 @@
 # Counter-Strike 1.6 Web Server <img alt="Counter-Strike 1.6 icon" align="right" width="128" height="128" src="./src/client/public/apple-touch-icon.png" />
 
+## CS16 Control Panel
+
+This fork adds a Russian-language control panel and isolated Xash3D game rooms to the original web client. The panel runs on Bun, React and SQLite. A supervisor starts the dedicated servers, and an AMX Mod X plugin reports player, round and match events. A private console channel handles commands. The browser does not need a server administration password to play.
+
+### Run the platform locally
+
+Use Docker with BuildKit and Linux/i386 support, Python 3, Bash and OpenSSL. Run from the repository root:
+
+```sh
+export CS16_OWNER_NAME=admin
+./ops/prepare.sh
+./ops/stack.sh up
+```
+
+Open <http://localhost:38080>. The startup command prints the path to the generated owner password file. Open the first room to manage the match, launch the game, or create an invite. Keep the supervisor running while playing. To stop the local platform, interrupt the foreground supervisor and run `./ops/stack.sh down`.
+
+The client downloads shared resources and the current map from a content-addressed asset store. IndexedDB retains verified files and checkpoints for interrupted transfers. To configure public addresses, storage, ports and owner access, see [the platform integration guide](panel/contract.md). The root Dockerfile builds the stand-alone game server. The examples below describe the original upstream image.
+
+## Upstream project
+
 This repository provides a **plug-and-play Docker image** for running a fully functional **Counter-Strike 1.6** client and dedicated server via the web. Powered by **Xash3D FWGS**, **WebRTC**, and modern web tooling, this setup allows for in-browser gameplay and remote multiplayer support.
 
 ## 🏆 Features

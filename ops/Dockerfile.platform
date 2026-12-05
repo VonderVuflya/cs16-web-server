@@ -1,0 +1,33 @@
+ARG ENGINE_IMAGE=ghcr.io/balintsoos/cs16-web-server@sha256:75a410e3406cbc525329df93216c740ca76d92d45b0da7e850ef762b4f106148
+ARG ENGINE_PLATFORM=linux/386
+FROM --platform=${ENGINE_PLATFORM} ${ENGINE_IMAGE} AS engine
+
+FROM oven/bun:1.4.0-slim@sha256:e0ee68d16ccb9927bf02aa7dd8fd4bf3369ee6d46da04faa72b05ce8bfd135f6 AS bun
+
+FROM bun AS panel-build
+WORKDIR /app/panel/web
+COPY panel/web/package.json panel/web/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY panel/web ./
+RUN bun run build
+
+FROM bun AS panel
+WORKDIR /app
+COPY panel/server ./panel/server
+COPY --from=panel-build /app/panel/web/dist ./panel/web/dist
+CMD ["bun", "run", "panel/server/app.ts"]
+
+FROM node:24.11.1-bookworm-slim@sha256:48abc13a19400ca3985071e287bd405a1d99306770eb81d61202fb6b65cf0b57 AS client-build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY vite.config.ts tsconfig.json ./
+COPY src/client ./src/client
+COPY --from=engine /xashds/public/assets/menu_emscripten_wasm32-D-hk5UhE.wasm ./src/client/src/client-libs/menu_emscripten_wasm32.wasm
+COPY --from=engine /xashds/public/assets/client_emscripten_wasm32-DTnwlpUC.wasm ./src/client/src/client-libs/client_emscripten_wasm32.wasm
+COPY --from=engine /xashds/public/assets/cs_emscripten_wasm32-fWg_6yVZ.so ./src/client/src/client-libs/cs_emscripten_wasm32.so
+RUN npm run build -- --base=./
+
+FROM nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284 AS gateway
+COPY ops/gateway.conf.template /etc/nginx/templates/default.conf.template
+COPY --from=client-build /app/src/client/dist /srv/client

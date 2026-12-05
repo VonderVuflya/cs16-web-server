@@ -1,1 +1,10 @@
-node_modules
+.git
+**/node_modules
+**/dist
+**/__pycache__
+ops/.local
+deploy
+var
+panel/var
+src/client/public/game-assets
+src/client/src/client-libs

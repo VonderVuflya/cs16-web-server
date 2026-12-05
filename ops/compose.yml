@@ -1,0 +1,63 @@
+name: ${CS16_PROJECT:-cs16-staging}
+
+services:
+  panel:
+    image: ${CS16_PROJECT:-cs16-staging}-panel:local
+    build:
+      context: ..
+      dockerfile: ops/Dockerfile.platform
+      target: panel
+    user: "${CS16_UID:?Set CS16_UID}:${CS16_GID:?Set CS16_GID}"
+    environment:
+      HOME: /tmp
+      PORT: 8080
+      CS16_DATA_DIR: /var/cs16/panel
+      CS16_ROOMS_DIR: /var/cs16/rooms
+      CS16_ROOM_ASSETS_DIR: /var/cs16/room-assets
+      CS16_STOCK_MAPS: /var/cs16/stock-maps.txt
+      CS16_FIRST_PORT: ${CS16_FIRST_PORT:-28000}
+      CS16_ROOM_LIMIT: ${CS16_ROOM_LIMIT:-4}
+      CS16_ORIGIN: ${CS16_ORIGIN:-http://localhost:38080}
+      CS16_PLAY_URL: "${CS16_GAME_ORIGIN:-${CS16_ORIGIN:-http://localhost:38080}}/game/{port}/?map={map}"
+      CS16_OWNER_NAME: ${CS16_OWNER_NAME:-admin}
+      CS16_OPEN_HOSTING: ${CS16_OPEN_HOSTING:-0}
+      CS16_OWNER_PASSWORD_FILE: /run/cs16/owner-password
+    volumes:
+      - ${CS16_STATE:?Set CS16_STATE}/panel:/var/cs16/panel
+      - ${CS16_STATE:?Set CS16_STATE}/rooms:/var/cs16/rooms
+      - ${CS16_STATE:?Set CS16_STATE}/room-assets:/var/cs16/room-assets:ro
+      - ${CS16_ARTIFACTS:?Set CS16_ARTIFACTS}/stock-maps.txt:/var/cs16/stock-maps.txt:ro
+      - ${CS16_OWNER_PASSWORD_FILE:?Set CS16_OWNER_PASSWORD_FILE}:/run/cs16/owner-password:ro
+    healthcheck:
+      test: [CMD, bun, -e, "await fetch('http://127.0.0.1:8080/health').then(r=>{if(r.status!==204)process.exit(1)})"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: ops/Dockerfile.platform
+      target: gateway
+    depends_on:
+      panel:
+        condition: service_healthy
+    environment:
+      CS16_LEGACY_GAME_HOST: ${CS16_LEGACY_GAME_HOST:-legacy-game.invalid}
+      CS16_PANEL_UPSTREAM: ${CS16_PANEL_UPSTREAM:-panel:8080}
+      NGINX_ENVSUBST_FILTER: '^CS16_(LEGACY_GAME_HOST|PANEL_UPSTREAM)$'
+    ports:
+      - "127.0.0.1:${CS16_GATEWAY_PORT:-38080}:8080"
+    volumes:
+      - ${CS16_ARTIFACTS:?Set CS16_ARTIFACTS}/game-assets:/srv/assets/stock:ro
+      - ${CS16_STATE:?Set CS16_STATE}/room-assets:/srv/assets/rooms:ro
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+networks:
+  default:
+    name: ${CS16_PROJECT:-cs16-staging}-net

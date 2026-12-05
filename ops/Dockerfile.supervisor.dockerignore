@@ -1,0 +1,4 @@
+**
+!runtime/supervisor.py
+!scripts/game-assets.py
+!ops/sync-assets.py

@@ -1,0 +1,15 @@
+diff --git a/metamod/src/meta_rehlds_api.cpp b/metamod/src/meta_rehlds_api.cpp
+index e6c2849..41eb3fa 100644
+--- a/metamod/src/meta_rehlds_api.cpp
++++ b/metamod/src/meta_rehlds_api.cpp
+@@ -46,6 +46,10 @@ bool rehlds_api_init(CSysModule* engineModule)
+
+ bool meta_init_rehlds_api()
+ {
++#ifdef METAMOD_XASH_STATIC_ENGINE
++	// This Xash3D engine is linked into the Go executable. It has no ReHLDS engine module.
++	return false;
++#endif
+ #ifdef _WIN32
+ 	// Find the most appropriate module handle from a list of DLL candidates
+ 	// Notes:

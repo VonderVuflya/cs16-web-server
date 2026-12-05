@@ -1,0 +1,14 @@
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git ca-certificates cmake make gcc-multilib g++-multilib \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+ARG METAMOD_REVISION=56590c5c70fa95775051888b7fe0a4e285856ebb
+RUN git init -q && git fetch --depth 1 https://github.com/rehlds/Metamod-R.git "$METAMOD_REVISION" \
+    && git checkout -q -B master FETCH_HEAD && test "$(git rev-parse HEAD)" = "$METAMOD_REVISION"
+COPY metamod-xash-static.patch /tmp/xash.patch
+RUN git apply /tmp/xash.patch && cmake -S . -B /build -DCMAKE_BUILD_TYPE=COMPAT_GLIBC \
+    -DCMAKE_CXX_FLAGS=-DMETAMOD_XASH_STATIC_ENGINE && cmake --build /build --parallel 2 \
+    && readelf -h /build/metamod/metamod_i386.so | grep -q 'Intel 80386'
+FROM scratch
+COPY --from=build /build/metamod/metamod_i386.so /metamod_i386.so

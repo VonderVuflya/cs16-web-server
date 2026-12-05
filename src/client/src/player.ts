@@ -4,15 +4,16 @@ const playerNameInput = document.getElementById(
   'player-name-input'
 ) as HTMLInputElement;
 
-const playerName = localStorage.getItem(PLAYER_NAME_KEY);
-if (playerName) {
-  playerNameInput.value = playerName;
-}
+try {
+  playerNameInput.value = localStorage.getItem(PLAYER_NAME_KEY) ?? '';
+} catch { /* The player can enter a name when storage is disabled. */ }
 
 export function getPlayerName(): string {
   return playerNameInput.value.trim();
 }
 
 export function cachePlayerName(playerName: string): void {
-  localStorage.setItem(PLAYER_NAME_KEY, playerName);
+  try {
+    localStorage.setItem(PLAYER_NAME_KEY, playerName);
+  } catch { /* Starting a match does not require saving the name. */ }
 }

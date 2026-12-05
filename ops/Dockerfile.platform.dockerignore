@@ -1,0 +1,13 @@
+**
+!ops/gateway.conf.template
+!panel/server/**
+!panel/web/**
+!src/client/**
+!package.json
+!package-lock.json
+!vite.config.ts
+!tsconfig.json
+**/node_modules
+**/dist
+**/__pycache__
+**/client-libs

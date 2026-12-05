@@ -1,0 +1,49 @@
+# Linux deployment overlay for ops/compose.yml.
+services:
+  room-supervisor:
+    image: ${CS16_PROJECT:-cs16-staging}-supervisor:local
+    build:
+      context: ..
+      dockerfile: ops/Dockerfile.supervisor
+    init: true
+    user: "${CS16_UID:?Set CS16_UID}:${CS16_GID:?Set CS16_GID}"
+    group_add: ["${CS16_DOCKER_GID:?Set the host Docker socket group ID}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 75s
+    restart: unless-stopped
+    depends_on:
+      panel:
+        condition: service_healthy
+    environment:
+      HOME: /tmp
+      CS16_ROOMS_DIR: "${CS16_STATE}/rooms"
+      CS16_ROOM_IMAGE: "${CS16_ROOM_IMAGE:-cs16-staging-room:local}"
+      CS16_DOCKER_NETWORK: "${CS16_PROJECT:-cs16-staging}-net"
+      CS16_ADVERTISE_IP: "${CS16_ADVERTISE_IP:?Set browser-reachable IP}"
+      CS16_UDP_BIND: "${CS16_UDP_BIND:-0.0.0.0}"
+      CS16_HTTP_BIND: 127.0.0.1
+      CS16_FIRST_PORT: "${CS16_FIRST_PORT:-28000}"
+      CS16_PRIMARY_ROTATION: "${CS16_PRIMARY_ROTATION:-}"
+      CS16_IDLE_SECONDS: "${CS16_IDLE_SECONDS:-900}"
+    volumes:
+      - "${CS16_STATE}/rooms:${CS16_STATE}/rooms"
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  room-assets:
+    image: ${CS16_PROJECT:-cs16-staging}-supervisor:local
+    build:
+      context: ..
+      dockerfile: ops/Dockerfile.supervisor
+    init: true
+    user: "${CS16_UID:?Set CS16_UID}:${CS16_GID:?Set CS16_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    command: [python3, -B, /app/ops/sync-assets.py, /stock, /rooms, /published]
+    volumes:
+      - "${CS16_ARTIFACTS}/game-assets:/stock:ro"
+      - "${CS16_STATE}/rooms:/rooms:ro"
+      - "${CS16_STATE}/room-assets:/published"

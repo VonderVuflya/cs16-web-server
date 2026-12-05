@@ -1,12 +1,10 @@
-FROM cm2network/steamcmd:root AS gamefiles
+FROM --platform=linux/386 ghcr.io/balintsoos/cs16-web-server@sha256:75a410e3406cbc525329df93216c740ca76d92d45b0da7e850ef762b4f106148 AS upstream-client
 
-RUN apt update && apt -y --no-install-recommends install zip
+FROM --platform=$BUILDPLATFORM python:3.12-alpine AS game-assets
 
-USER steam
-RUN ./steamcmd.sh +force_install_dir /home/steam/gamefiles +login anonymous +app_update 90 +quit
-
-WORKDIR /home/steam/gamefiles
-RUN zip -r gamefiles.zip valve cstrike
+COPY --from=upstream-client /xashds/public/gamefiles.zip /gamefiles.zip
+COPY scripts/game-assets.py /game-assets.py
+RUN python3 /game-assets.py /gamefiles.zip /out/game-assets
 
 FROM debian:bookworm-slim AS engine
 
@@ -93,10 +91,17 @@ RUN npm ci
 COPY vite.config.ts vite.config.ts
 COPY tsconfig.json tsconfig.json
 COPY src/client src/client
+COPY scripts/install-client-libs.sh scripts/install-client-libs.sh
+COPY --from=upstream-client /xashds/public/assets /tmp/upstream-assets
+RUN sh scripts/install-client-libs.sh /tmp/upstream-assets src/client/src/client-libs
 
 RUN npm run build
 
-FROM debian:bookworm-slim AS final
+FROM upstream-client AS release-server
+USER root
+RUN rm -rf /xashds/public
+
+FROM debian:bookworm-slim AS runtime
 
 ENV XASH3D_BASEDIR=/xashds
 
@@ -107,6 +112,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1:i386 \
     ca-certificates \
     openssl \
+    python3 \
     && apt-get clean
 
 RUN groupadd xashds && useradd -m -g xashds xashds
@@ -114,13 +120,9 @@ USER xashds
 WORKDIR /xashds
 ENV LD_LIBRARY_PATH=/xashds
 
-COPY --from=hlds /opt/xash/xashds .
-COPY --from=go /go/xash ./xash
 COPY --from=client /client/src/client/dist ./public
-COPY --from=engine /xash/build/filesystem/filesystem_stdio.so ./filesystem_stdio.so
-COPY --from=engine "/usr/lib/i386-linux-gnu/libstdc++.so.6" "./libstdc++.so.6"
-COPY --from=engine "/usr/lib/i386-linux-gnu/libgcc_s.so.1" "./libgcc_s.so.1"
-COPY --from=gamefiles /home/steam/gamefiles/gamefiles.zip ./public/gamefiles.zip
+COPY --from=game-assets /out/game-assets ./public/game-assets
+COPY scripts/game-assets.py /usr/local/lib/cs16/game-assets.py
 EXPOSE 27015/udp
 
 # Start server
@@ -128,3 +130,16 @@ ENTRYPOINT ["./xash", "+ip", "0.0.0.0", "-port", "27015", "-game", "cstrike"]
 
 # Default start parameters
 CMD ["+map de_dust2", "+maxplayers", "16"]
+
+# Native source builds need the upstream Xash and Go wrapper repositories.
+FROM runtime AS source-runtime
+COPY --from=hlds /opt/xash/xashds .
+COPY --from=go /go/xash ./xash
+COPY --from=engine /xash/build/filesystem/filesystem_stdio.so ./filesystem_stdio.so
+COPY --from=engine "/usr/lib/i386-linux-gnu/libstdc++.so.6" "./libstdc++.so.6"
+COPY --from=engine "/usr/lib/i386-linux-gnu/libgcc_s.so.1" "./libgcc_s.so.1"
+
+FROM runtime AS final
+COPY --from=release-server /xashds .
+COPY configs/valve valve
+COPY configs/cstrike cstrike

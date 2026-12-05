@@ -1,3 +1,5 @@
+import { getRoomUrls, readLiveRoom, roomChanged, type LiveRoom } from './assets';
+import { readRoomPassword, sanitizePlayerName } from './commands';
 import { createEngine } from './engine';
 import { getGameFiles } from './gamefiles';
 import { removeDesktop, updateProgress, updateStatus } from './desktop';
@@ -5,71 +7,161 @@ import { cachePlayerName, getPlayerName } from './player';
 import type { Xash3DWebRTC } from './webrtc';
 
 const playButton = document.getElementById('play-button') as HTMLButtonElement;
+const cacheWarning = document.getElementById('cache-warning')!;
+const href = new URL(window.location.href);
+const fragment = href.hash;
+const flags = new URLSearchParams(fragment.slice(1));
+const autoJoin = flags.get('rejoin') === '1';
+if (flags.has('password') || autoJoin) {
+  href.hash = '';
+  window.history.replaceState(window.history.state, '', href);
+}
+const room = getRoomUrls(href.href);
+let mounted: { engine: Xash3DWebRTC; map: string } | undefined;
+let enginePromise: Promise<Xash3DWebRTC> | undefined;
 
 async function initApp() {
+  playButton.disabled = true;
+  playButton.textContent = 'Play';
+  let loadingHeartbeat: number | undefined;
   try {
-    const engine = createEngine();
-    await initEngine(engine);
-    playButton.addEventListener('click', (e) => {
-      e.preventDefault();
-      start(engine);
-    });
+    const password = readRoomPassword(fragment);
+    const loadingStatus = () => getLiveRoom({ password });
+    loadingHeartbeat = window.setInterval(() => void loadingStatus(), 25_000);
+    const live = await loadingStatus();
+    const requested = live?.map ?? room.map;
+    if (!mounted || requested && mounted.map !== requested.toLowerCase()) {
+      mounted = await initEngine(requested);
+    }
+    const { engine, map } = mounted;
+    const current = await loadingStatus();
+    if (current && current.map !== map) {
+      rejoin(current.map, password, autoJoin);
+      return;
+    }
+    if (live && room.map !== map) {
+      href.searchParams.set('map', map);
+      window.history.replaceState(window.history.state, '', href);
+    }
+    updateStatus('Connecting to game room…');
+    await engine.connect(room.websocket);
+    updateStatus('Game loaded successfully!');
+    const state = current ?? live;
+    playButton.onclick = () => start(engine, state, password);
     playButton.disabled = false;
+    if (autoJoin) start(engine, state, password);
   } catch (error) {
     console.error('Failed to load game:', error);
-    updateStatus('Failed to load game. Please try again later.');
+    updateStatus(error instanceof Error ? error.message : 'Failed to load the game.');
+    playButton.textContent = 'Retry';
+    playButton.onclick = () => void initApp();
+    playButton.disabled = false;
+  } finally {
+    window.clearInterval(loadingHeartbeat);
   }
 }
 
-async function initEngine(engine: Xash3DWebRTC): Promise<void> {
-  const [gamefiles] = await Promise.all([getGameFiles(), engine.init()]);
-
-  const fileEntries = Object.entries(gamefiles.files);
-  let totalFiles = fileEntries.length;
-  let filesLoaded = 0;
-
-  await Promise.all(
-    fileEntries.map(async ([filename, file]) => {
-      if (file.dir) {
-        totalFiles -= 1;
-        return;
-      }
-
-      const path = '/rodir/' + filename;
-      const dir = path.split('/').slice(0, -1).join('/');
-
-      engine.em.FS.mkdirTree(dir);
-      engine.em.FS.writeFile(path, await file.async('uint8array'));
-
-      filesLoaded += 1;
-      updateProgress(filesLoaded, totalFiles);
-      updateStatus(`Loading game files... (${filesLoaded}/${totalFiles})`);
-    })
-  );
-
+async function initEngine(requested: string | null): Promise<{ engine: Xash3DWebRTC; map: string }> {
+  enginePromise ??= (async () => {
+    const engine = createEngine();
+    await engine.init();
+    return engine;
+  })().catch((error: unknown) => {
+    enginePromise = undefined;
+    throw error;
+  });
+  const engine = await enginePromise;
+  updateStatus('Reading game asset manifest…');
+  cacheWarning.hidden = true;
+  let frame: number | undefined;
+  let map: string;
+  const formatMiB = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+  try {
+    map = await getGameFiles(room.assets, requested, (asset, bytes) => {
+      const path = `/rodir/${asset.path}`;
+      engine.em.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
+      engine.em.FS.writeFile(path, bytes);
+    }, (progress) => {
+      frame ??= requestAnimationFrame(() => {
+        frame = undefined;
+        updateProgress(progress.bytes, Math.max(progress.totalBytes, 1));
+        updateStatus(`Loading ${progress.map}… ${formatMiB(progress.bytes)} / ${formatMiB(progress.totalBytes)} MiB · ${progress.files} / ${progress.totalFiles} files`);
+      });
+    }, () => { cacheWarning.hidden = false; });
+  } finally {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+  }
+  updateProgress(1, 1);
   engine.em.FS.chdir('/rodir');
-
-  updateStatus('Game loaded successfully!');
+  return { engine, map };
 }
 
-function start(engine: Xash3DWebRTC): void {
-  removeDesktop();
-  const playerName = getPlayerName();
+async function getLiveRoom(loading?: { password: string | null }): Promise<LiveRoom | null> {
+  try {
+    const headers = new Headers();
+    if (loading) {
+      headers.set('X-CS16-Loading', '1');
+      if (loading.password) headers.set('X-CS16-Room-Key', loading.password);
+    }
+    const response = await fetch(room.state, {
+      cache: 'no-store',
+      mode: 'same-origin',
+      redirect: 'error',
+      signal: AbortSignal.timeout(3_000),
+      headers,
+    });
+    return response.ok ? readLiveRoom(await response.json()) : null;
+  } catch {
+    return null;
+  }
+}
+
+function promptOnLeave(event: BeforeUnloadEvent): void {
+  event.preventDefault();
+  event.returnValue = '';
+}
+
+function rejoin(map: string, password: string | null, autoStart: boolean): void {
+  window.removeEventListener('beforeunload', promptOnLeave);
+  const destination = new URL(window.location.href);
+  destination.searchParams.set('map', map);
+  const fragment = new URLSearchParams();
+  if (password) fragment.set('password', password);
+  if (autoStart) fragment.set('rejoin', '1');
+  destination.hash = fragment.toString();
+  window.history.replaceState(window.history.state, '', destination);
+  window.location.reload();
+}
+
+async function watchRoom(previous: LiveRoom, password: string | null): Promise<void> {
+  const current = await getLiveRoom();
+  if (current && roomChanged(previous, current)) {
+    rejoin(current.map, password, true);
+    return;
+  }
+  const baseline = current?.instanceId ? current : previous;
+  window.setTimeout(() => void watchRoom(baseline, password), 2_000);
+}
+
+function start(engine: Xash3DWebRTC, state: LiveRoom | null, password: string | null): void {
+  const playerName = sanitizePlayerName(getPlayerName());
   cachePlayerName(playerName);
 
+  // The Emscripten entry point can defer main until its runtime dependencies finish.
+  Object.assign(engine.em!.Module, { postRun: [() => {
+    engine.Cmd_ExecuteString('_vgui_menus 0');
+    if (!window.matchMedia('(hover: hover)').matches) {
+      engine.Cmd_ExecuteString('touch_enable 1');
+    }
+    engine.Cmd_ExecuteString(`name "${playerName}"`);
+    if (password) engine.Cmd_ExecuteString(`password "${password}"`);
+    engine.Cmd_ExecuteString('connect 127.0.0.1:8080');
+  }] });
   engine.main();
-  engine.Cmd_ExecuteString('_vgui_menus 0');
-  if (!window.matchMedia('(hover: hover)').matches) {
-    engine.Cmd_ExecuteString('touch_enable 1');
-  }
-  engine.Cmd_ExecuteString(`name "${playerName}"`);
-  engine.Cmd_ExecuteString('connect 127.0.0.1:8080');
+  removeDesktop();
 
-  window.addEventListener('beforeunload', (event) => {
-    event.preventDefault();
-    event.returnValue = '';
-    return '';
-  });
+  window.addEventListener('beforeunload', promptOnLeave);
+  if (state) void watchRoom(state, password);
 }
 
-initApp();
+void initApp();
